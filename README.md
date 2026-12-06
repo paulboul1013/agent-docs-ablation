@@ -16,6 +16,7 @@
 | `inventory.sh` | 列出 repo 裡 agent 會讀到的文字檔與大小 |
 | `audit_transcript.py` | 從 `claude -p` 的 stream-json log 查出一次執行載入了什麼、讀了哪些檔案 |
 | `blind.py` | 把各候選 worktree 的 diff 盲化，交給評審 |
+| `run_probes.py` | 對每個候選平行跑自動探測（隱藏測試等） |
 | `score.py` | 套用事先登記的刪減規則，輸出 KEEP／PRUNE |
 
 ## 安裝

@@ -13,10 +13,13 @@ description: Audit a repo's agent-facing text (AGENTS.md, CLAUDE.md, skills, cur
 |---|---|
 | `inventory.sh [repo]` | 列出 agent 文字：bytes、行數、種類、路徑；symlink 或內容相同的檔案標 `same as X`，總數只算一次。含 git 忽略但 agent 讀得到的 `.claude/`、`CLAUDE.local.md`、`.cursor/`；跳過二進位檔 |
 | `audit_transcript.py RUN.jsonl [--docs inv.tsv]` | 一次執行載入了什麼（skills、plugins、MCP、agents，取自 stream-json 的 `init`）、呼叫了哪些 skill、讀了哪些檔案；加 `--docs` 時每份文件標 `read`／`read-shell`／`invoked`／`named`／`never` |
-| `blind.py BASE OUT WT...` | 每個候選 worktree 產生一份盲化 diff：排除受測文字（預設 `CLAUDE.md AGENTS.md .claude .cursor .cursorrules`），SHA、分支名、worktree 名換掉，順序打亂；對照表寫在 `OUT/.key.json` |
+| `blind.py BASE OUT WT...` | 每個候選 worktree 產生一份盲化 diff：排除受測文字（預設 `CLAUDE.md AGENTS.md .claude .cursor .cursorrules`），SHA、分支名、worktree 名換掉，順序打亂；對照表寫在 `OUT/.key.json`。已有 `.key.json` 時會追加，所以每個條件各跑一次、各用自己的條件 commit 當 BASE，輸出到同一個 `OUT` |
+| `run_probes.py OUT [-j N] -- CMD` | 依 `OUT/.key.json` 對每個候選平行跑自動探測（`{wt}`、`{cand}` 會代入），結果寫成 `OUT/cand-XXXX.probe.txt`，worktree 路徑遮掉；印出每個候選的秒數與總時間 |
 | `score.py prereg.json scores.tsv` | 套用事先登記的刪減規則，印出評分表與 KEEP／PRUNE；任一條件重複次數不足就不給結論 |
 
-整個流程分四個階段，每個階段結束時給使用者看結果，再進下一階段。第 3 階段會花真錢（9 次以上的完整 agent 執行加評審），開跑前先報預估的執行次數，取得同意。
+整個流程分四個階段，每個階段結束時給使用者看結果，再進下一階段。第 3 階段會花真錢和時間（每個任務 6 次完整 agent 執行加評審），開跑前先報預估的執行次數與牆鐘時間，取得同意。
+
+**時間預算**：第 3 階段的 agent 執行和評審平行跑，各只要幾分鐘；拖慢整個流程的是自動探測。凡是一個候選一個指令的步驟（執行、探測、評審）都平行跑，不要寫成依序的迴圈。
 
 ## 1. 盤點
 
@@ -47,15 +50,16 @@ description: Audit a repo's agent-facing text (AGENTS.md, CLAUDE.md, skills, cur
 
 - **任務**：1–2 個這個 repo 的真實任務，最好是已經修好的 issue，把 repo 退回修之前的 commit，這樣有已知的正確答案。任務要用得到受測的文字（例如會碰到某個 skill 涵蓋的流程）。
 - **評分標準**：客觀、可重現的分數，例如 0–10 分：隱藏測試全過 4 分、壓力測試或變體全過 2 分、沒有不相關的改動 1 分、遵守專案規則 3 分（由評審依明列的規則逐條判定）。隱藏測試和壓力測試要先寫好，放在 runner 看不到的地方。
-- **刪減規則**，例如：`{"conditions": ["A","B","C"], "statistic": "median", "margin": 2, "min_replicates": 3}`。意思是較大的文字集合只有在中位數比較小的集合高至少 2 分時才保留。`conditions` 由大到小排列。
-- **條件**：
+- **自動探測**：一個指令，只跑這個任務的隱藏測試、壓力測試和專案的快速回歸測試。耗時的完整測試套件（例如整本書的測試）不放進探測，除非任務改到它涵蓋的部分，這時只跑相關的章節或子集。登記前在基準版本和參考答案上平行各跑一次，量出單次秒數，估算 `單次秒數 × ⌈候選數 ÷ 平行數⌉` 寫進登記。單次超過 3 分鐘就先縮小探測範圍。
+- **刪減規則**，例如：`{"conditions": ["A","C"], "statistic": "median", "margin": 2, "min_replicates": 3}`。意思是較大的文字集合只有在中位數比較小的集合高至少 2 分時才保留。`conditions` 由大到小排列。
+- **條件**：預設只比 A 和 C，每個任務 6 次執行。只有在使用者想知道「領域文件和流程 skill 哪個在幫忙」時才加 B。
   - A：第 2 階段之後完整的指示與 skills。
-  - B：只有領域相關的指示（根目錄指示裡講這個專案的部分，加上領域文件；不含流程 skill）。
+  - B（選用）：只有領域相關的指示（根目錄指示裡講這個專案的部分，加上領域文件；不含流程 skill）。
   - C：只有最精簡的根目錄指示（0 個 skill、沒有額外文件）。
 
 ### 3.2 準備條件
 
-1. 從同一個基準 commit 開出三個 commit，各自只改受測的文字（刪掉或縮減檔案）。用 `git diff --stat` 確認三者之間只差在這些檔案。
+1. 從同一個基準 commit 為每個條件開出一個 commit，各自只改受測的文字（刪掉或縮減檔案）。用 `git diff --stat` 確認條件之間只差在這些檔案。
 2. 每次執行用全新的 worktree：`git worktree add $W/runs/<cond>-<n> <cond-commit>`。
 3. 使用者層級的設定（`~/.claude` 的 CLAUDE.md、skills、plugins）在三個條件之間必須相同，最好完全不載入：用 `--setting-sources project`。
 
@@ -69,8 +73,8 @@ claude -p "$(cat $W/task.md)" --output-format stream-json --verbose \
 ```
 
 - 每次都是全新的 process 與 worktree，不接續 session。
-- 9 次的提示詞完全相同，提示詞裡不提條件。
-- 可以平行跑，但每次執行的 worktree 要分開。
+- 所有執行的提示詞完全相同，提示詞裡不提條件。
+- 全部同時在背景啟動（每次執行的 worktree 分開），等全部結束再進下一步。
 
 ### 3.4 稽核洩漏
 
@@ -82,9 +86,9 @@ claude -p "$(cat $W/task.md)" --output-format stream-json --verbose \
 
 ### 3.5 盲評
 
-1. `$K/blind.py <基準commit> $W/blind $W/runs/*`，得到 `cand-XXXX.diff`。
-2. 需要建置產物時，在每個 worktree 建置並跑隱藏測試和壓力測試，結果用 `cand-XXXX` 命名存起來（自動探測分數）。
-3. 評審用**和 runner 不同的模型**，每個候選開一個全新的 `claude -p` 執行，只給它：評分標準、規則清單、該候選的 diff 與自動探測結果。不給分支名、條件、log 或其他候選。
+1. 每個條件跑一次 `$K/blind.py <該條件的commit> $W/blind $W/runs/<cond>-*`，全部輸出到同一個 `$W/blind`，得到 `cand-XXXX.diff` 和合併的 `.key.json`。
+2. `$K/run_probes.py $W/blind -j <核心數> -- <登記的探測指令，用 {wt} 指 worktree>`，得到每個候選的 `cand-XXXX.probe.txt`（自動探測分數）。總時間明顯超過登記時的估算就停下來查原因，不要乾等。
+3. 評審用**和 runner 不同的模型**，每個候選開一個全新的 `claude -p` 執行，全部同時啟動，只給它：評分標準、規則清單、該候選的 diff 與自動探測結果。不給分支名、條件、log 或其他候選。
 4. 分數寫進 `scores.tsv` 之後才打開 `.key.json`，換回條件名稱。
 
 ## 4. 報告與刪減

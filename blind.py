@@ -17,7 +17,9 @@ Redaction touches only what identifies a candidate, never ordinary code:
   is left alone. Each token replacement is reported on stderr so a name that
   collides with code can be spotted.
 The mapping goes to OUT_DIR/.key.json; do not show it to the judge until the
-scores are final.
+scores are final. An existing .key.json is extended, not replaced, so run it
+once per condition (each with its own condition commit as BASE) into the same
+OUT_DIR.
 """
 import argparse, json, os, random, re, secrets, shutil, subprocess, sys, tempfile
 
@@ -62,11 +64,17 @@ def main():
     def redact_sha(m):
         return "<sha>" if any(s.startswith(m.group(0)) for s in shas) else m.group(0)
 
+    key_path = os.path.join(a.out, ".key.json")
+    key = json.load(open(key_path, encoding="utf-8")) if os.path.exists(key_path) else {}
+    dup = [wt for wt in wts if wt in key.values()]
+    if dup:
+        sys.exit(f"already in {key_path}: {', '.join(dup)}")
     order = list(wts)
     random.SystemRandom().shuffle(order)
-    key = {}
     for wt in order:
         cid = "cand-" + secrets.token_hex(2)
+        while cid in key:
+            cid = "cand-" + secrets.token_hex(2)
         diff = worktree_diff(wt, base_sha, a.exclude)
         diff = re.sub(r"(?m)^index [0-9a-f]+(\.\.[0-9a-f]+)?", "index <sha>", diff)
         diff = sha_re.sub(redact_sha, diff)
@@ -78,9 +86,9 @@ def main():
         with open(os.path.join(a.out, cid + ".diff"), "w", encoding="utf-8") as fh:
             fh.write(diff)
         key[cid] = wt
-    with open(os.path.join(a.out, ".key.json"), "w", encoding="utf-8") as fh:
+        print(cid)
+    with open(key_path, "w", encoding="utf-8") as fh:
         json.dump(key, fh, indent=2)
-    print("\n".join(sorted(key)))
 
 if __name__ == "__main__":
     main()
